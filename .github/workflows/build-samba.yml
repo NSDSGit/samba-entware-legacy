@@ -1,0 +1,191 @@
+
+name: Build Samba for R3D
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+
+    steps:
+      - name: Free disk space
+        run: |
+          echo "=== Before cleanup ==="
+          df -h /
+
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /opt/ghc
+
+          echo "=== After cleanup ==="
+          df -h /
+
+      - name: Prepare official Entware builder
+        run: |
+          git clone --depth 1 \
+            https://github.com/Entware/docker.git entware-docker
+
+          docker build \
+            -t r3d-entware-builder entware-docker
+
+          docker builder prune -f
+
+          docker volume create r3d-entware-home
+
+          mkdir -p output
+
+          BUILD_UID=$(docker run --rm r3d-entware-builder id -u)
+          BUILD_GID=$(docker run --rm r3d-entware-builder id -g)
+
+          sudo chown "$BUILD_UID:$BUILD_GID" output
+
+          df -h /
+
+      - name: Compile Samba without O_PATH
+        shell: bash
+        run: |
+          set -o pipefail
+
+          docker run --rm -i \
+            --name r3d-entware-builder \
+            -v r3d-entware-home:/home/me \
+            -v "$PWD/output:/output" \
+            r3d-entware-builder bash -se <<'BUILD' 2>&1 | tee build.log
+
+          set -euo pipefail
+
+          cd /home/me
+
+          echo "=== Clone Entware ==="
+
+          git clone --depth 1 \
+            https://github.com/Entware/Entware.git
+
+          cd Entware
+
+          git rev-parse HEAD > /output/entware-commit.txt
+
+          echo "=== Update package feeds ==="
+
+          make package/symlinks
+
+          echo "=== Select ARMv7 legacy target ==="
+
+          cp configs/armv7-3.2.config .config
+
+          make defconfig
+
+          echo "=== Locate Samba recipe ==="
+
+          mapfile -t RECIPES < <(
+            find -L package/feeds \
+              -path '*/samba4/Makefile' \
+              -type f
+          )
+
+          if [ "${#RECIPES[@]}" -ne 1 ]; then
+              printf '%s\n' "${RECIPES[@]}"
+              echo "ERROR: Cannot uniquely identify Samba recipe"
+              exit 1
+          fi
+
+          RECIPE="${RECIPES[0]}"
+          PACKAGE="${RECIPE%/Makefile}"
+
+          echo "Recipe: $RECIPE"
+          echo "Package: $PACKAGE"
+
+          grep -E '^PKG_(NAME|VERSION|RELEASE):=' "$RECIPE" \
+            | tee /output/samba-version.txt
+
+          echo "=== Apply DISABLE_OPATH ==="
+
+          cp "$RECIPE" /tmp/samba-Makefile.original
+
+          grep -q '^TARGET_CFLAGS' "$RECIPE"
+
+          sed -i '/^TARGET_CFLAGS.*D_FILE_OFFSET_BITS=64/a TARGET_CFLAGS += -DDISABLE_OPATH' "$RECIPE"
+
+          grep -q '^TARGET_CFLAGS += -DDISABLE_OPATH' "$RECIPE"
+
+          diff -u /tmp/samba-Makefile.original "$RECIPE" \
+            > /output/no-opath.patch || test "$?" -eq 1
+
+          cat /output/no-opath.patch
+
+          cp .config /output/entware.config
+
+          echo "=== Build host tools ==="
+
+          make -j2 tools/install V=s
+
+          echo "=== Build ARM toolchain ==="
+
+          make -j2 toolchain/install V=s
+
+          echo "=== Prepare target ==="
+
+          make -j2 target/compile V=s
+
+          echo "=== Prepare Samba sources ==="
+
+          make "$PACKAGE/prepare" V=s
+
+          echo "=== Verify DISABLE_OPATH support ==="
+
+          find build_dir \
+            -path '*/lib/replace/system/filesys.h' \
+            -exec grep -nH DISABLE_OPATH {} \; \
+            | tee /output/opath-source-check.txt
+
+          test -s /output/opath-source-check.txt
+
+          echo "=== Compile Samba ==="
+
+          make -j2 "$PACKAGE/compile" V=s
+
+          echo "=== Collect IPK packages ==="
+
+          find bin -type f \
+            -name 'samba4-*.ipk' \
+            -exec cp -v {} /output/ \;
+
+          cd /output
+
+          ls -lh
+
+          compgen -G 'samba4-server_*.ipk' > /dev/null
+          compgen -G 'samba4-libs_*.ipk' > /dev/null
+
+          sha256sum *.ipk > SHA256SUMS
+
+          echo "=== Build completed ==="
+          cat SHA256SUMS
+
+          BUILD
+
+      - name: Upload compiled packages
+        if: success()
+        uses: actions/upload-artifact@v6
+        with:
+          name: samba-r3d-armv7-no-opath
+          path: output/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: samba-build-log
+          path: |
+            build.log
+            output/*.txt
+            output/*.patch
+          retention-days: 7
+          if-no-files-found: warn
